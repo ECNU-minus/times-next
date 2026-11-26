@@ -1,0 +1,11 @@
+{
+  "name": "ecnu-times-api",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "email-validator": "^2.0.4"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}
