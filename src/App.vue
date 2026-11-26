@@ -26,16 +26,23 @@ const followed = useStorage<string[]>('times:followed', [])
 /** 收藏保存完整快照，这样即使通知已从 notices.json 中过期清理也不会丢失 */
 const bookmarks = useStorage<Notice[]>('times:bookmarks', [])
 const readLinks = useStorage<string[]>('times:read', [])
-/** 当前导航：all | following | bookmarks | source:<id> */
-const nav = useStorage<string>('times:nav', 'all')
-const theme = useStorage<'light' | 'dark'>(
-  'times:theme',
-  window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
-)
+/** 当前导航为固定视图名称或选中的来源 ID 列表 */
+const nav = useStorage<string | string[]>('times:nav', 'all')
+const defaultTheme = window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'
+const theme = useStorage<'light' | 'dark'>('times:theme', defaultTheme)
+if (theme.value !== 'dark' && theme.value !== 'light') theme.value = defaultTheme
 
 // 来源被删除后，清理失效的偏好
 followed.value = followed.value.filter((id) => sourceMap.has(id))
-if (nav.value.startsWith('source:') && !sourceMap.has(nav.value.slice(7))) nav.value = 'all'
+if (Array.isArray(nav.value)) {
+  const validIds = [...new Set(nav.value.filter((id) => sourceMap.has(id)))]
+  nav.value = validIds.length ? validIds : 'all'
+} else if (typeof nav.value === 'string' && nav.value.startsWith('source:')) {
+  const id = nav.value.slice(7)
+  nav.value = sourceMap.has(id) ? [id] : 'all'
+} else if (nav.value !== 'following' && nav.value !== 'bookmarks') {
+  nav.value = 'all'
+}
 
 const followedSet = computed(() => new Set(followed.value))
 const bookmarkSet = computed(() => new Set(bookmarks.value.map((b) => b.link)))
@@ -54,7 +61,10 @@ const failed = computed(
   () => new Map((data.value?.sources ?? []).filter((s) => !s.ok).map((s) => [s.id, s.error ?? '未知错误'])),
 )
 const notices = computed(() => (data.value?.notices ?? []).filter((n) => sourceMap.has(n.sourceId)))
-const currentSource = computed(() => (nav.value.startsWith('source:') ? sourceMap.get(nav.value.slice(7)) : undefined))
+const selectedSourceIds = computed(() => (Array.isArray(nav.value) ? nav.value : []))
+const selectedSourceSet = computed(() => new Set(selectedSourceIds.value))
+const selectedSources = computed(() => selectedSourceIds.value.map((id) => sourceMap.get(id)!))
+const currentSource = computed(() => (selectedSources.value.length === 1 ? selectedSources.value[0] : undefined))
 
 function matchesQuery(n: Notice): boolean {
   if (!tokens.value.length) return true
@@ -64,7 +74,7 @@ function matchesQuery(n: Notice): boolean {
 
 /** 当前页面的通知 */
 const navNotices = computed(() => {
-  if (currentSource.value) return notices.value.filter((n) => n.sourceId === currentSource.value!.id)
+  if (selectedSourceSet.value.size) return notices.value.filter((n) => selectedSourceSet.value.has(n.sourceId))
   switch (nav.value) {
     case 'following':
       return notices.value.filter((n) => followedSet.value.has(n.sourceId))
@@ -112,6 +122,7 @@ const groups = computed(() => {
 const heading = computed(() => {
   const s = currentSource.value
   if (s) return { eyebrow: categoryLabel.get(s.category) ?? '', title: s.name }
+  if (selectedSources.value.length > 1) return { eyebrow: '', title: '所选来源通知' }
   switch (nav.value) {
     case 'following':
       return { eyebrow: 'Following', title: '我的关注' }
@@ -123,13 +134,22 @@ const heading = computed(() => {
 })
 
 watch([nav, query, unreadOnly], () => (visibleCount.value = PAGE_SIZE))
-watch(nav, () => {
-  showDrawer.value = false
-  window.scrollTo({ top: 0 })
-})
+watch(nav, () => window.scrollTo({ top: 0 }))
 watch(theme, (t) => document.documentElement.classList.toggle('dark', t === 'dark'), { immediate: true })
 
 // ---------- 操作 ----------
+function navigate(view: string) {
+  nav.value = view
+  showDrawer.value = false
+}
+
+function toggleSource(id: string) {
+  const ids = selectedSourceSet.value.has(id)
+    ? selectedSourceIds.value.filter((selectedId) => selectedId !== id)
+    : [...selectedSourceIds.value, id]
+  nav.value = ids.length ? ids : 'all'
+}
+
 function markRead(link: string) {
   if (readSet.value.has(link)) return
   readLinks.value = [...readLinks.value, link].slice(-MAX_READ)
@@ -173,7 +193,8 @@ const sidebarProps = computed(() => ({
   counts: counts.value,
   followed: followed.value,
   failed: failed.value,
-  nav: nav.value,
+  view: typeof nav.value === 'string' ? nav.value : undefined,
+  selectedSources: selectedSourceSet.value,
   totals: totals.value,
 }))
 
@@ -191,7 +212,7 @@ const pillBtn =
         <button type="button" :class="[iconBtn, '-ml-2 lg:hidden']" aria-label="打开导航" @click="showDrawer = true">
           <Menu class="h-5 w-5" :stroke-width="1.75" />
         </button>
-        <a href="./" class="flex items-center gap-3" @click.prevent="nav = 'all'">
+        <a href="./" class="flex items-center gap-3" @click.prevent="navigate('all')">
           <img :src="baseUrl + 'favicon.ico'" alt="" class="h-8 w-8 rounded-full ring-1 ring-stone-200 dark:ring-night-600" />
           <div class="leading-none">
             <div class="font-serif text-[17px] font-semibold tracking-wide text-stone-900 dark:text-stone-50">旧闻缓递</div>
@@ -231,7 +252,7 @@ const pillBtn =
       <!-- 桌面端导航 -->
       <aside class="hidden lg:block">
         <div class="sticky top-24 max-h-[calc(100vh-7rem)] overflow-y-auto pb-6 pr-1 [scrollbar-width:thin]">
-          <SourceSidebar v-bind="sidebarProps" @navigate="nav = $event" @toggle-follow="toggleFollow" />
+          <SourceSidebar v-bind="sidebarProps" @navigate="navigate" @toggle-source="toggleSource" @toggle-follow="toggleFollow" />
         </div>
       </aside>
 
@@ -248,7 +269,7 @@ const pillBtn =
             class="h-14 w-14 rounded-full bg-white object-cover ring-1 ring-stone-200 dark:ring-night-600"
           />
           <div class="min-w-0">
-            <p class="text-[11px] font-medium uppercase tracking-[0.22em] text-ecnu-600 dark:text-ecnu-300">{{ heading.eyebrow }}</p>
+            <p v-if="heading.eyebrow" class="text-[11px] font-medium uppercase tracking-[0.22em] text-ecnu-600 dark:text-ecnu-300">{{ heading.eyebrow }}</p>
             <h1 class="mt-1.5 font-serif text-[28px] font-semibold leading-tight text-stone-900 dark:text-stone-50">
               {{ heading.title }}
             </h1>
@@ -269,6 +290,21 @@ const pillBtn =
             <a :href="currentSource.homepage" target="_blank" rel="noopener noreferrer" :class="pillBtn">
               官网 <ArrowUpRight class="h-3.5 w-3.5" :stroke-width="1.75" />
             </a>
+          </div>
+          <div v-if="selectedSources.length > 1" class="flex w-full flex-wrap items-center gap-2">
+            <button
+              v-for="source in selectedSources"
+              :key="source.id"
+              type="button"
+              :class="pillBtn"
+              :aria-label="`移除筛选：${source.name}`"
+              @click="toggleSource(source.id)"
+            >
+              {{ source.name }} <X class="h-3.5 w-3.5" />
+            </button>
+            <button type="button" class="rounded-lg px-2 py-1.5 text-[13px] text-ecnu-700 hover:underline dark:text-ecnu-300" @click="navigate('all')">
+              清空
+            </button>
           </div>
         </div>
 
@@ -395,7 +431,7 @@ const pillBtn =
 
         <footer class="mt-16 border-t border-stone-200 pt-6 text-center text-xs leading-relaxed text-stone-400 dark:border-night-600">
           数据由 <a href="https://github.com/DIYgod/RSSHub" target="_blank" rel="noopener noreferrer" class="underline-offset-2 hover:text-stone-600 hover:underline">RSSHub</a>
-          每 4 小时抓取自各学院官网 ·
+          每 2 小时抓取自各学院官网 ·
           <a href="https://github.com/ECNU-minus" target="_blank" rel="noopener noreferrer" class="underline-offset-2 hover:text-stone-600 hover:underline">ECNU-minus</a>
         </footer>
       </main>
@@ -417,7 +453,12 @@ const pillBtn =
             </button>
           </div>
           <div class="flex-1 overflow-y-auto p-3">
-            <SourceSidebar v-bind="sidebarProps" @navigate="nav = $event" @toggle-follow="toggleFollow" />
+            <SourceSidebar v-bind="sidebarProps" @navigate="navigate" @toggle-source="toggleSource" @toggle-follow="toggleFollow" />
+          </div>
+          <div v-if="selectedSources.length" class="border-t border-stone-200 p-3 dark:border-night-600">
+            <button type="button" class="w-full rounded-lg bg-ecnu-600 px-4 py-2 text-sm text-white hover:bg-ecnu-700" @click="showDrawer = false">
+              查看通知（已选 {{ selectedSources.length }} 个来源）
+            </button>
           </div>
         </div>
       </div>

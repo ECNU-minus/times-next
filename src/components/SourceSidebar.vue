@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { AlertTriangle, Bookmark, Newspaper, Star } from 'lucide-vue-next'
+import { AlertTriangle, Bookmark, Check, Newspaper, Star } from 'lucide-vue-next'
 import type { Source } from '../types/notice.ts'
 import { CATEGORIES } from '../data/categories.ts'
 
@@ -10,13 +10,14 @@ const props = defineProps<{
   /** 已关注的来源 ID，按关注顺序排列 */
   followed: string[]
   failed: Map<string, string>
-  /** 当前导航：all | following | bookmarks | source:<id> */
-  nav: string
+  view?: string
+  selectedSources: ReadonlySet<string>
   totals: { all: number; following: number; bookmarks: number }
 }>()
 
 const emit = defineEmits<{
   navigate: [nav: string]
+  'toggle-source': [id: string]
   'toggle-follow': [id: string]
 }>()
 
@@ -42,7 +43,7 @@ const views = computed(() => [
 ])
 
 const row =
-  'relative flex w-full items-center gap-2.5 rounded-lg px-2.5 py-[7px] text-left text-[13.5px] transition-colors'
+  'relative flex w-full items-center rounded-lg px-2.5 py-[7px] text-left text-[13.5px] transition-colors'
 const idle = 'text-stone-600 hover:bg-stone-200/50 hover:text-stone-900 dark:text-stone-400 dark:hover:bg-night-700 dark:hover:text-stone-100'
 const active =
   'bg-white font-medium text-ecnu-700 shadow-[0_1px_2px_rgba(28,25,23,0.06)] ring-1 ring-stone-200/80 dark:bg-night-700 dark:text-ecnu-200 dark:ring-night-600'
@@ -52,7 +53,7 @@ const active =
   <nav class="space-y-6">
     <ul class="space-y-0.5">
       <li v-for="v in views" :key="v.nav">
-        <button type="button" :class="[row, nav === v.nav ? active : idle]" @click="emit('navigate', v.nav)">
+        <button type="button" :class="[row, 'gap-2.5', view === v.nav ? active : idle]" :aria-current="view === v.nav ? 'page' : undefined" @click="emit('navigate', v.nav)">
           <component :is="v.icon" class="h-4 w-4 shrink-0" :stroke-width="1.75" />
           <span class="flex-1">{{ v.label }}</span>
           <span class="text-xs tabular-nums text-stone-400 dark:text-stone-500">{{ v.count }}</span>
@@ -71,9 +72,17 @@ const active =
         <li v-for="s in g.sources" :key="s.id" class="group relative">
           <button
             type="button"
-            :class="[row, 'pr-9', nav === `source:${s.id}` ? active : idle]"
-            @click="emit('navigate', `source:${s.id}`)"
+            :class="[row, 'gap-1.5 pr-8', selectedSources.has(s.id) ? active : idle]"
+            :aria-pressed="selectedSources.has(s.id)"
+            @click="emit('toggle-source', s.id)"
           >
+            <span
+              aria-hidden="true"
+              class="grid h-3.5 w-3.5 shrink-0 place-items-center rounded border"
+              :class="selectedSources.has(s.id) ? 'border-ecnu-600 bg-ecnu-600 text-white dark:border-ecnu-400' : 'border-stone-400 dark:border-stone-500'"
+            >
+              <Check v-if="selectedSources.has(s.id)" class="h-3 w-3" />
+            </span>
             <img
               :src="base + s.logo"
               alt=""
