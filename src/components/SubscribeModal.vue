@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onUnmounted, ref, watch } from 'vue'
+import { validate as isValidEmailSyntax } from 'email-validator'
 import { Bell, Check, Clock, Loader2, Mail, ShieldCheck, Sparkles, Trash2, X } from 'lucide-vue-next'
 import { CATEGORIES } from '../data/categories.ts'
 import type { PushFrequency, Source } from '../types/notice.ts'
@@ -16,6 +17,9 @@ const emit = defineEmits<{
 }>()
 
 const API_BASE = (import.meta.env.VITE_SUBSCRIPTION_API_URL || 'https://times-api.myecnu.org').replace(/\/+$/, '')
+const STUDENT_DOMAIN = '@stu.ecnu.edu.cn'
+const DEFAULT_SOURCE_IDS = ['bksy', 'cxcy-announcement', 'cxcy-contest']
+const RESEND_COOLDOWN_SECONDS = 60
 
 interface SavedSubPrefs {
   email: string
@@ -33,29 +37,49 @@ const savedPrefs = useStorage<SavedSubPrefs>('times:sub-prefs', {
 })
 
 const mode = ref<'subscribe' | 'unsubscribe'>('subscribe')
-const email = ref(savedPrefs.value.email)
+const savedEmail = savedPrefs.value.email.trim().toLowerCase()
+const emailPrefix = ref(isValidStudentEmail(savedEmail) ? savedEmail.slice(0, -STUDENT_DOMAIN.length) : '')
+const email = computed(() => `${emailPrefix.value.trim().toLowerCase()}${STUDENT_DOMAIN}`)
+const emailError = ref('')
 const frequency = ref<PushFrequency>(savedPrefs.value.frequency || 'instant')
-const selectedSources = ref<string[]>([...savedPrefs.value.sources])
+const availableSourceIds = computed(() => new Set(props.sources.map((source) => source.id)))
+const cachedSourceIds = filterAvailableSources(savedPrefs.value.sources)
+if (cachedSourceIds.length !== savedPrefs.value.sources.length) {
+  savedPrefs.value = { ...savedPrefs.value, sources: cachedSourceIds }
+}
+const selectedSources = ref(cachedSourceIds)
 const keywordsText = ref(savedPrefs.value.keywordsText || '')
 
 const code = ref('')
-const verificationToken = ref('')
+const codeExpiresAt = ref('')
 const countdown = ref(0)
 let timer: ReturnType<typeof setInterval> | null = null
+const codeHint = computed(() => codeExpiresAt.value ? `验证码有效至 ${codeExpiresAt.value}` : '验证码 10 分钟内有效')
 
 const sendingCode = ref(false)
 const submitting = ref(false)
 const feedback = ref<{ type: 'ok' | 'err'; text: string } | null>(null)
 
+watch(email, () => {
+  code.value = ''
+  codeExpiresAt.value = ''
+  feedback.value = null
+})
+
+onUnmounted(stopCountdown)
+
 // 首次打开且尚未选择过订阅源时，默认同步「我的关注」或常用教务源
+let hasOpened = false
 watch(
   () => props.open,
   (isOpen) => {
     if (!isOpen) return
     feedback.value = null
-    if (selectedSources.value.length === 0) {
-      selectedSources.value = props.followed.length > 0 ? [...props.followed] : ['bksy', 'cxcy', 'contest']
+    if (!hasOpened && selectedSources.value.length === 0) {
+      const followed = filterAvailableSources(props.followed)
+      selectedSources.value = followed.length ? followed : filterAvailableSources(DEFAULT_SOURCE_IDS)
     }
+    hasOpened = true
   },
   { immediate: true },
 )
@@ -69,6 +93,10 @@ const groupedSources = computed(() =>
   })),
 )
 
+function filterAvailableSources(ids: string[]): string[] {
+  return [...new Set(ids.filter((id) => availableSourceIds.value.has(id)))]
+}
+
 function toggleSource(id: string) {
   if (selectedSet.value.has(id)) {
     selectedSources.value = selectedSources.value.filter((x) => x !== id)
@@ -78,9 +106,8 @@ function toggleSource(id: string) {
 }
 
 function syncFromFollowed() {
-  if (props.followed.length > 0) {
-    selectedSources.value = [...props.followed]
-  }
+  const followed = filterAvailableSources(props.followed)
+  if (followed.length) selectedSources.value = followed
 }
 
 function selectAll() {
@@ -91,27 +118,39 @@ function clearAll() {
   selectedSources.value = []
 }
 
-function isValidEmail(addr: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr.trim())
+function isValidStudentEmail(address: string): boolean {
+  return address.endsWith(STUDENT_DOMAIN) && isValidEmailSyntax(address)
 }
 
-function startCountdown(sec = 60) {
-  countdown.value = sec
-  if (timer) clearInterval(timer)
+function handleEmailInput(event: Event) {
+  const input = event.target as HTMLInputElement
+  const trimmed = input.value.trim()
+  const prefix = trimmed.toLowerCase().endsWith(STUDENT_DOMAIN) ? trimmed.slice(0, -STUDENT_DOMAIN.length) : input.value
+  if (input.value !== prefix) input.value = prefix
+  emailPrefix.value = prefix
+  emailError.value = prefix.includes('@') ? '只需填写 @ 前的用户名部分，仅限 @stu.ecnu.edu.cn' : ''
+}
+
+function stopCountdown() {
+  if (timer !== null) clearInterval(timer)
+  timer = null
+}
+
+function startCountdown(seconds = RESEND_COOLDOWN_SECONDS) {
+  stopCountdown()
+  const deadline = Date.now() + seconds * 1000
+  countdown.value = seconds
   timer = setInterval(() => {
-    countdown.value--
-    if (countdown.value <= 0 && timer) {
-      clearInterval(timer)
-      timer = null
-    }
+    countdown.value = Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+    if (countdown.value === 0) stopCountdown()
   }, 1000)
 }
 
 async function handleSendCode() {
   feedback.value = null
-  const cleanEmail = email.value.trim().toLowerCase()
-  if (!isValidEmail(cleanEmail)) {
-    feedback.value = { type: 'err', text: '请输入格式正确的邮箱地址' }
+  const cleanEmail = email.value
+  if (!isValidStudentEmail(cleanEmail)) {
+    emailError.value = '请输入有效的华东师大学生邮箱用户名'
     return
   }
   sendingCode.value = true
@@ -121,12 +160,20 @@ async function handleSendCode() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ email: cleanEmail }),
     })
+    if (res.status === 429) {
+      const retryAfter = Number(res.headers.get('Retry-After'))
+      startCountdown(Number.isSafeInteger(retryAfter) && retryAfter > 0 ? retryAfter : RESEND_COOLDOWN_SECONDS)
+    }
     const data = await res.json().catch(() => ({}))
     if (!res.ok || !data.ok) {
       throw new Error(data.error || `请求失败 (HTTP ${res.status})`)
     }
-    verificationToken.value = data.token
-    startCountdown(60)
+    const expiresAt = new Date(data.expiresAt)
+    codeExpiresAt.value = Number.isFinite(expiresAt.getTime())
+      ? expiresAt.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+      : ''
+    code.value = ''
+    startCountdown()
     feedback.value = { type: 'ok', text: `验证码已发送至 ${cleanEmail}，请查收邮件（含垃圾箱）` }
   } catch (e) {
     feedback.value = {
@@ -140,57 +187,60 @@ async function handleSendCode() {
 
 async function handleSubmit() {
   feedback.value = null
-  const cleanEmail = email.value.trim().toLowerCase()
-  if (!isValidEmail(cleanEmail)) {
-    feedback.value = { type: 'err', text: '请输入有效的邮箱地址' }
+  const cleanEmail = email.value
+  if (!isValidStudentEmail(cleanEmail)) {
+    emailError.value = '请输入有效的华东师大学生邮箱用户名'
     return
   }
-  if (!code.value.trim() || !verificationToken.value) {
-    feedback.value = { type: 'err', text: '请先点击「获取验证码」并输入收到的 6 位验证码' }
+  const verificationCode = code.value.trim()
+  if (!/^\d{6}$/.test(verificationCode)) {
+    feedback.value = { type: 'err', text: '请输入邮件中的 6 位数字验证码' }
     return
   }
 
-  if (mode.value === 'subscribe' && selectedSources.value.length === 0) {
+  const isSubscribe = mode.value === 'subscribe'
+  if (isSubscribe && selectedSources.value.length === 0) {
     feedback.value = { type: 'err', text: '请至少勾选 1 个要订阅的通知来源' }
     return
   }
 
-  const keywords = keywordsText.value
-    .split(/[,，\s]+/)
-    .map((k) => k.trim())
-    .filter(Boolean)
+  const preferences = {
+    email: cleanEmail,
+    frequency: frequency.value,
+    sources: [...selectedSources.value],
+    keywordsText: keywordsText.value.trim(),
+  }
+  const verification = { email: cleanEmail, code: verificationCode }
+  const payload = isSubscribe
+    ? {
+        ...verification,
+        sources: preferences.sources,
+        frequency: preferences.frequency,
+        keywords: preferences.keywordsText.split(/[,，\s]+/).filter(Boolean),
+      }
+    : verification
 
   submitting.value = true
   try {
-    const endpoint = mode.value === 'subscribe' ? '/api/subscribe' : '/api/unsubscribe'
+    const endpoint = isSubscribe ? '/api/subscribe' : '/api/unsubscribe'
     const res = await fetch(`${API_BASE}${endpoint}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        email: cleanEmail,
-        code: code.value.trim(),
-        token: verificationToken.value,
-        sources: selectedSources.value,
-        frequency: frequency.value,
-        keywords,
-      }),
+      body: JSON.stringify(payload),
     })
     const data = await res.json().catch(() => ({}))
     if (!res.ok || !data.ok) {
       throw new Error(data.error || `提交失败 (HTTP ${res.status})`)
     }
 
-    if (mode.value === 'subscribe') {
+    if (isSubscribe) {
       savedPrefs.value = {
-        email: cleanEmail,
-        frequency: frequency.value,
-        sources: [...selectedSources.value],
-        keywordsText: keywordsText.value.trim(),
+        ...preferences,
         subscribedAt: new Date().toISOString(),
       }
       feedback.value = {
         type: 'ok',
-        text: `订阅成功！已为您订阅 ${selectedSources.value.length} 个院系/部门通知，确认邮件已发送。`,
+        text: `订阅成功！已为您订阅 ${preferences.sources.length} 个院系/部门通知。`,
       }
     } else {
       savedPrefs.value = {
@@ -200,7 +250,7 @@ async function handleSubmit() {
       feedback.value = { type: 'ok', text: `已成功退订 ${cleanEmail} 的所有邮件通知。` }
     }
     code.value = ''
-    verificationToken.value = ''
+    codeExpiresAt.value = ''
   } catch (e) {
     feedback.value = {
       type: 'err',
@@ -252,6 +302,7 @@ async function handleSubmit() {
         <div class="flex border-b border-stone-200/80 bg-stone-100/70 px-6 pt-2.5 dark:border-night-600 dark:bg-night/50">
           <button
             type="button"
+            :disabled="submitting"
             class="border-b-2 px-4 pb-2.5 text-[13px] font-medium transition"
             :class="
               mode === 'subscribe'
@@ -264,6 +315,7 @@ async function handleSubmit() {
           </button>
           <button
             type="button"
+            :disabled="submitting"
             class="border-b-2 px-4 pb-2.5 text-[13px] font-medium transition"
             :class="
               mode === 'unsubscribe'
@@ -286,19 +338,33 @@ async function handleSubmit() {
         <div class="flex-1 space-y-5 overflow-y-auto px-6 py-5 [scrollbar-width:thin]">
           <!-- 1. 邮箱与验证码 -->
           <div class="space-y-3">
-            <label class="block text-xs font-medium text-stone-700 dark:text-stone-300">
-              1. 接收邮箱（支持华师校园邮箱 <code class="rounded bg-stone-200/70 px-1 py-0.5 text-[11px] dark:bg-night-700">@stu.ecnu.edu.cn</code>、QQ、163 等）
+            <label for="subscription-email" class="block text-xs font-medium text-stone-700 dark:text-stone-300">
+              1. 接收邮箱（仅限华东师大学生邮箱）
             </label>
             <div class="flex flex-col gap-2 sm:flex-row">
-              <input
-                v-model="email"
-                type="email"
-                placeholder="yourname@stu.ecnu.edu.cn"
-                class="flex-1 rounded-lg border border-stone-200 bg-white px-3.5 py-2 text-[13.5px] outline-none transition placeholder:text-stone-400 focus:border-ecnu-400 focus:ring-4 focus:ring-ecnu-100 dark:focus:ring-ecnu-900/50 dark:border-night-600 dark:bg-night dark:focus:border-ecnu-700"
-              />
+              <div class="flex min-w-0 flex-1 items-center rounded-lg border border-stone-200 bg-white transition focus-within:border-ecnu-400 focus-within:ring-4 focus-within:ring-ecnu-100 dark:border-night-600 dark:bg-night dark:focus-within:border-ecnu-700 dark:focus-within:ring-ecnu-900/50">
+                <input
+                  id="subscription-email"
+                  :value="emailPrefix"
+                  type="text"
+                  inputmode="email"
+                  autocomplete="username"
+                  autocapitalize="none"
+                  :spellcheck="false"
+                  :disabled="sendingCode || submitting"
+                  :aria-invalid="!!emailError"
+                  :aria-describedby="emailError ? 'subscription-email-domain subscription-email-error' : 'subscription-email-domain'"
+                  placeholder="邮箱用户名"
+                  class="w-0 min-w-0 flex-1 rounded-l-lg bg-transparent px-3.5 py-2 text-[13.5px] outline-none placeholder:text-stone-400"
+                  @input="handleEmailInput"
+                />
+                <span id="subscription-email-domain" class="shrink-0 border-l border-stone-200 px-2.5 text-[13px] text-stone-500 dark:border-night-600 dark:text-stone-400">
+                  {{ STUDENT_DOMAIN }}
+                </span>
+              </div>
               <button
                 type="button"
-                :disabled="sendingCode || countdown > 0 || !email.trim()"
+                :disabled="sendingCode || submitting || countdown > 0 || !emailPrefix.trim()"
                 class="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg border border-stone-200 bg-white px-4 py-2 text-[13px] font-medium text-stone-700 transition hover:border-stone-300 hover:bg-stone-50 disabled:pointer-events-none disabled:opacity-50 dark:border-night-600 dark:bg-night-700 dark:text-stone-200"
                 @click="handleSendCode"
               >
@@ -306,16 +372,19 @@ async function handleSubmit() {
                 <span>{{ countdown > 0 ? `${countdown}s 后可重发` : '获取邮箱验证码' }}</span>
               </button>
             </div>
+            <p v-if="emailError" id="subscription-email-error" role="alert" class="text-xs text-rose-700 dark:text-rose-300">{{ emailError }}</p>
             <div class="flex items-center gap-2">
               <input
                 v-model="code"
                 type="text"
                 inputmode="numeric"
+                autocomplete="one-time-code"
                 maxlength="6"
+                aria-label="6 位邮箱验证码"
                 placeholder="输入邮件收到的 6 位数字验证码"
                 class="w-full rounded-lg border border-stone-200 bg-white px-3.5 py-2 text-[13.5px] tracking-widest outline-none transition placeholder:tracking-normal placeholder:text-stone-400 focus:border-ecnu-400 focus:ring-4 focus:ring-ecnu-100 dark:focus:ring-ecnu-900/50 sm:max-w-xs dark:border-night-600 dark:bg-night dark:focus:border-ecnu-700"
               />
-              <span class="text-[11px] text-stone-400">验证码 10 分钟内有效</span>
+              <span class="text-[11px] text-stone-400">{{ codeHint }}</span>
             </div>
           </div>
 
@@ -339,7 +408,7 @@ async function handleSubmit() {
                     :class="frequency === 'instant' ? 'text-ecnu-600 dark:text-ecnu-300' : 'text-stone-400'"
                   />
                   <div>
-                    <div class="text-[13px] font-medium text-stone-900 dark:text-stone-100">每 4 小时增量推送（推荐）</div>
+                    <div class="text-[13px] font-medium text-stone-900 dark:text-stone-100">每 2 小时增量推送（推荐）</div>
                     <p class="mt-0.5 text-[11.5px] leading-relaxed text-stone-500 dark:text-stone-400">
                       每次抓取发现所选院系有新通知时立即发信，无新增绝不打扰
                     </p>
@@ -361,9 +430,9 @@ async function handleSubmit() {
                     :class="frequency === 'daily' ? 'text-ecnu-600 dark:text-ecnu-300' : 'text-stone-400'"
                   />
                   <div>
-                    <div class="text-[13px] font-medium text-stone-900 dark:text-stone-100">每日汇总日报（20:00）</div>
+                    <div class="text-[13px] font-medium text-stone-900 dark:text-stone-100">每日晚间汇总</div>
                     <p class="mt-0.5 text-[11.5px] leading-relaxed text-stone-500 dark:text-stone-400">
-                      每天晚 8 点汇总过去 24 小时所选院系的新通知合并发一封
+                      将过去 24 小时内所选院系的新通知汇总为一封邮件
                     </p>
                   </div>
                 </button>
@@ -475,7 +544,7 @@ async function handleSubmit() {
             </button>
             <button
               type="button"
-              :disabled="submitting"
+              :disabled="submitting || sendingCode"
               class="inline-flex items-center gap-1.5 rounded-lg px-4 py-2 text-[13px] font-medium text-white shadow-sm transition disabled:pointer-events-none disabled:opacity-50"
               :class="mode === 'subscribe' ? 'bg-ecnu-600 hover:bg-ecnu-700' : 'bg-rose-600 hover:bg-rose-700'"
               @click="handleSubmit"
