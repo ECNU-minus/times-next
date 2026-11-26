@@ -66,7 +66,7 @@ jobs:
         env:
           SUBSCRIPTION_API_URL: ${{ vars.SUBSCRIPTION_API_URL || 'https://times-api.myecnu.org' }}
           SITE_URL: ${{ vars.SITE_URL || 'https://times.myecnu.org' }}
-          RESEND_FROM: ${{ vars.RESEND_FROM || '华师旧闻缓递 <notify@myecnu.org>' }}
+          RESEND_FROM: ${{ vars.RESEND_FROM || '华师旧闻缓递 <times@myecnu.org>' }}
           SECRET_KEY: ${{ secrets.SECRET_KEY }}
           RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
         run: npm run notify

@@ -8,7 +8,7 @@
 
 ```
 各学院官网 ──► RSSHub 路由 (/ecnu/*) ──► scripts/fetch-notices.ts ──► public/notices.json ──► Vue 前端 ──► GitHub Pages
-                 └─────────── 都在一次 GitHub Actions 运行中完成（每 4 小时）───────────┘
+                 └─────────── 都在一次 GitHub Actions 运行中完成（每 2 小时）───────────┘
 ```
 
 1. **RSSHub**：每个学院的通知页对应一条路由，负责把 HTML 页面转成 RSS XML。路由维护在 [ECNU-minus/RSSHub](https://github.com/ECNU-minus/RSSHub)，并已合并进官方仓库。
@@ -30,14 +30,14 @@
 ### 前端功能
 
 - 关键词搜索（标题、摘要、来源名称），按 `/` 快速聚焦，命中词高亮
-- 按分类（教务综合 / 书院 / 理工 / 人文社科）或具体来源筛选，支持多选
+- 左侧按「教务 · 综合」「书院」「学院」展示来源。勾选多个来源可合并查看通知，点击顶部的来源标签可移除该筛选，也可一次清空。
 - **我的关注**：给来源加星标，之后打开即只看自己关心的通知
-- **邮件订阅**：免账号注册，支持按院系/部门 + 关键词定向订阅，支持「每 4 小时增量推送」或「每日 20:00 汇总日报」，邮件底部一键退订
+- **邮件订阅**：仅限华东师大学生邮箱（`@stu.ecnu.edu.cn`），填写邮箱用户名并完成验证码验证即可按院系、部门和关键词定向订阅。可选「每 2 小时增量推送」或「每日晚间汇总」，邮件底部提供一键退订。
 - **收藏**：保存通知快照，原通知过期后仍可查看
 - **已读 / 未读**：点击过的通知变灰；支持"只看未读"和"全部已读"
 - 新抓取到的通知显示 NEW 标记；按日期分组；深色模式；移动端适配
 
-所有个人数据只保存在浏览器的 `localStorage` 中。
+关注、收藏、已读记录和界面偏好保存在浏览器的 `localStorage` 中。邮件订阅设置还会保存到 Cloudflare Worker 绑定的 KV 中，以便定时发信。
 
 ## 本地开发
 
@@ -74,14 +74,14 @@ npm run fetch        # 默认请求 http://localhost:1200
    - 在 [Resend](https://resend.com) 注册并验证发信域名（如 `myecnu.org`），创建一个 API Key（`re_...`）。
 2. **部署 Cloudflare Worker**：
    - 在 Cloudflare Dashboard 创建一个 KV Namespace（命名为 `SUBSCRIBERS`）。
-   - 创建一个 Worker（如 `ecnu-times-api`，或绑定自定义域名 `times-api.myecnu.org`），将 [`worker/index.js`](worker/index.js) 代码粘贴进去（或在 `worker/` 目录执行 `npx wrangler deploy`）。
+   - 在 `worker/` 目录执行 `npm install`，将 KV Namespace ID 填入 [`worker/cloudflare.config.ts`](worker/cloudflare.config.ts)，然后执行 `cf deploy` 部署（配置文件同时声明了 KV 绑定、`AUTH_GUARD` Durable Object 和自定义域名 `times-api.myecnu.org`）。
    - 在 Worker 的 **Settings → Bindings / Variables** 中配置：
      - KV 绑定：`SUBSCRIBERS`
      - Secret：`RESEND_API_KEY`（你的 Resend API Key）
-     - Secret：`SECRET_KEY`（任意随机长字符串，用于签名验证码与 GitHub Actions 鉴权）
-     - Variable：`RESEND_FROM`（如 `华师旧闻缓递 <notify@myecnu.org>`）
+     - Secret：`SECRET_KEY`（随机长字符串，用于签名一键退订链接及 GitHub Actions 鉴权）
+     - Variable：`RESEND_FROM`（如 `华师旧闻缓递 <times@myecnu.org>`）
      - Variable：`SITE_URL`（如 `https://times.myecnu.org`）
 3. **配置 GitHub Actions 变量与密钥**：
    - 在仓库 **Settings → Secrets and variables → Actions** 中添加：
-     - Secrets：`RESEND_API_KEY`、`SECRET_KEY`（与 Worker 中的值保持一致）
-     - Variables：`SUBSCRIPTION_API_URL`（Worker 的访问地址，如 `https://times-api.myecnu.org`）、`RESEND_FROM`
+     - Secrets：`RESEND_API_KEY`、`SECRET_KEY`（与 Worker 中的值保持一致），以及用于主分支变更自动部署 Worker（[`.github/workflows/deploy-worker.yml`](.github/workflows/deploy-worker.yml)）的 `CLOUDFLARE_API_TOKEN`
+     - Variables：`SUBSCRIPTION_API_URL`（Worker 的访问地址，如 `https://times-api.myecnu.org`）、`RESEND_FROM`、`CLOUDFLARE_ACCOUNT_ID`
