@@ -6,10 +6,11 @@
  *   SUBSCRIPTION_API_URL  Cloudflare Worker 地址（如 https://times-api.myecnu.org）
  *   SECRET_KEY            与 Worker 一致的鉴权密钥
  *   RESEND_API_KEY        Resend API Key
- *   RESEND_FROM           发件人（默认 "华师旧闻缓递 <notify@myecnu.org>"）
+ *   RESEND_FROM           发件人（默认 "华师旧闻缓递 <times@myecnu.org>"）
  *   SITE_URL              主站地址（默认 "https://times.myecnu.org"）
  *   FORCE_DAILY_DIGEST    设为 "true" 时强制触发每日汇总（用于手动测试）
  */
+import { createHash } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -22,9 +23,23 @@ const SOURCES_PATH = resolve(ROOT, 'src/data/sources.json')
 const SUBSCRIPTION_API_URL = (process.env.SUBSCRIPTION_API_URL ?? '').replace(/\/+$/, '')
 const SECRET_KEY = process.env.SECRET_KEY ?? ''
 const RESEND_API_KEY = process.env.RESEND_API_KEY ?? ''
-const RESEND_FROM = process.env.RESEND_FROM || '华师旧闻缓递 <notify@myecnu.org>'
+const RESEND_FROM = process.env.RESEND_FROM || '华师旧闻缓递 <times@myecnu.org>'
 const SITE_URL = (process.env.SITE_URL || 'https://times.myecnu.org').replace(/\/+$/, '')
 const FORCE_DAILY = process.env.FORCE_DAILY_DIGEST === 'true'
+
+const BATCH_SIZE = 100
+const BATCH_RETRIES = 2
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+interface OutgoingEmail {
+  from: string
+  to: string[]
+  subject: string
+  html: string
+  text: string
+  headers?: Record<string, string>
+}
 
 function escapeHtml(str: string): string {
   return str
@@ -42,6 +57,15 @@ function getShanghaiHour(date = new Date()): number {
     hour12: false,
   }).format(date)
   return Number(hourStr) % 24
+}
+
+function getShanghaiDate(date = new Date()): string {
+  return new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).format(date)
 }
 
 function formatDateLabel(iso: string | null): string {
@@ -142,9 +166,9 @@ function renderEmail(
 
         <div style="margin-top:24px;padding-top:16px;border-top:1px solid #e7e5e4;font-size:12px;color:#78716c;line-height:1.7;text-align:center;">
           <div>
-            <a href="${SITE_URL}" style="color:#7a2c38;text-decoration:underline;">前往旧闻缓递网页版</a>
+            <a href="${escapeHtml(SITE_URL)}" style="color:#7a2c38;text-decoration:underline;">前往旧闻缓递网页版</a>
             &nbsp;·&nbsp;
-            <a href="${SITE_URL}/?subscribe=1" style="color:#7a2c38;text-decoration:underline;">修改订阅院系/频率</a>
+            <a href="${escapeHtml(SITE_URL)}/?subscribe=1" style="color:#7a2c38;text-decoration:underline;">修改订阅院系/频率</a>
             ${
               sub.unsubUrl
                 ? `&nbsp;·&nbsp;<a href="${escapeHtml(sub.unsubUrl)}" style="color:#78716c;text-decoration:underline;">一键取消订阅</a>`
@@ -157,6 +181,81 @@ function renderEmail(
   `
 
   return { subject, html, text: textLines.join('\n') }
+}
+
+function buildEmailItem(sub: Subscriber, matched: Notice[], sourceMap: Map<string, Source>): OutgoingEmail {
+  const { subject, html, text } = renderEmail(sub, matched, sourceMap)
+  return {
+    from: RESEND_FROM,
+    to: [sub.email],
+    subject,
+    html,
+    text,
+    ...(sub.unsubUrl ? { headers: { 'List-Unsubscribe': `<${sub.unsubUrl}>` } } : {}),
+  }
+}
+
+function matchNotices(sub: Subscriber, pool: Notice[]): Notice[] {
+  if (pool.length === 0) return []
+  const sourceSet = new Set(sub.sources)
+  const keywords = (sub.keywords ?? []).map((k) => k.toLowerCase()).filter(Boolean)
+  return pool.filter((n) => {
+    if (!sourceSet.has(n.sourceId)) return false
+    if (keywords.length === 0) return true
+    const hay = `${n.title} ${n.summary}`.toLowerCase()
+    return keywords.some((kw) => hay.includes(kw))
+  })
+}
+
+async function sendBatches(
+  kind: 'instant' | 'daily',
+  runKey: string,
+  emails: OutgoingEmail[],
+): Promise<{ sent: number; failedBatches: number }> {
+  let sent = 0
+  let failedBatches = 0
+
+  for (let i = 0; i < emails.length; i += BATCH_SIZE) {
+    const batch = emails.slice(i, i + BATCH_SIZE)
+    const batchIndex = Math.floor(i / BATCH_SIZE)
+    const body = JSON.stringify(batch)
+    // 使用基于批次内容的稳定幂等键，确保重试复用原内容且不会向已成功收件人重复发信
+    const digest = createHash('sha256').update(body).digest('hex').slice(0, 16)
+    const idempotencyKey = `ecnu-times/${kind}/${runKey}/b${batchIndex}-${digest}`
+
+    let delivered = false
+    for (let attempt = 0; attempt <= BATCH_RETRIES; attempt++) {
+      try {
+        const res = await fetch('https://api.resend.com/emails/batch', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${RESEND_API_KEY}`,
+            'Content-Type': 'application/json',
+            'Idempotency-Key': idempotencyKey,
+          },
+          body,
+          signal: AbortSignal.timeout(30_000),
+        })
+        if (res.ok) {
+          delivered = true
+          sent += batch.length
+          break
+        }
+        const errText = await res.text()
+        const retryable = res.status === 429 || res.status >= 500
+        console.error(`❌ [${kind}] 第 ${batchIndex + 1} 批发送失败 (HTTP ${res.status}): ${errText}`)
+        if (!retryable || attempt === BATCH_RETRIES) break
+      } catch (e) {
+        console.error(`❌ [${kind}] 第 ${batchIndex + 1} 批网络异常:`, e instanceof Error ? e.message : String(e))
+        if (attempt === BATCH_RETRIES) break
+      }
+      await sleep(2000 * (attempt + 1))
+    }
+
+    if (!delivered) failedBatches++
+  }
+
+  return { sent, failedBatches }
 }
 
 async function main() {
@@ -176,8 +275,10 @@ async function main() {
   // 1. 本次抓取新增的通知（供 instant 订阅者使用）
   const instantNotices = data.notices.filter((n) => n.firstSeenAt === data.updatedAt)
 
-  // 2. 过去 24 小时新增的通知（供 daily 订阅者在北京时间 20:00 档次使用）
-  const shanghaiHour = getShanghaiHour()
+  // 2. 过去 24 小时新增的通知（供 daily 订阅者在北京时间晚间窗口使用）
+  const now = new Date()
+  const shanghaiHour = getShanghaiHour(now)
+  const todayShanghai = getShanghaiDate(now)
   const isDailyWindow = FORCE_DAILY || (shanghaiHour >= 19 && shanghaiHour <= 22)
   const dayAgo = Date.parse(data.updatedAt) - 24 * 3600_000
   const dailyNotices = isDailyWindow
@@ -185,7 +286,7 @@ async function main() {
     : []
 
   console.log(
-    `📬 邮件检查：本次新增 ${instantNotices.length} 条；当前北京时间 ${shanghaiHour}:00（日报窗口：${isDailyWindow ? `开启，24h 内新增 ${dailyNotices.length} 条` : '非日报时段'}）`,
+    `📬 邮件检查：本次新增 ${instantNotices.length} 条；北京时间 ${todayShanghai} ${shanghaiHour}:00（日报窗口：${isDailyWindow ? `开启，24h 内新增 ${dailyNotices.length} 条` : '非日报时段'}）`,
   )
 
   if (instantNotices.length === 0 && dailyNotices.length === 0) {
@@ -193,7 +294,7 @@ async function main() {
     return
   }
 
-  // 拉取订阅者列表
+  // 拉取订阅者列表及当日日报发送状态
   const subRes = await fetch(`${SUBSCRIPTION_API_URL}/api/subscribers`, {
     headers: { Authorization: `Bearer ${SECRET_KEY}` },
     signal: AbortSignal.timeout(20_000),
@@ -201,72 +302,66 @@ async function main() {
   if (!subRes.ok) {
     throw new Error(`拉取订阅者列表失败: HTTP ${subRes.status}`)
   }
-  const { subscribers = [] } = (await subRes.json()) as { subscribers: Subscriber[] }
-  console.log(`👥 共读取到 ${subscribers.length} 位订阅用户`)
+  const { subscribers = [], lastDailySentDate = null } = (await subRes.json()) as {
+    subscribers: Subscriber[]
+    lastDailySentDate?: string | null
+  }
+  console.log(`👥 共读取到 ${subscribers.length} 位订阅用户（上次日报日期：${lastDailySentDate ?? '无'}）`)
   if (subscribers.length === 0) return
 
-  // 构建待发送队列
-  const emailsToSend: Array<{
-    from: string
-    to: string[]
-    subject: string
-    html: string
-    text: string
-    headers?: Record<string, string>
-  }> = []
-
-  for (const sub of subscribers) {
-    const pool = sub.frequency === 'daily' ? dailyNotices : instantNotices
-    if (pool.length === 0) continue
-
-    const sourceSet = new Set(sub.sources)
-    const keywords = (sub.keywords ?? []).map((k) => k.toLowerCase()).filter(Boolean)
-
-    const matched = pool.filter((n) => {
-      if (!sourceSet.has(n.sourceId)) return false
-      if (keywords.length === 0) return true
-      const hay = `${n.title} ${n.summary}`.toLowerCase()
-      return keywords.some((kw) => hay.includes(kw))
-    })
-
-    if (matched.length === 0) continue
-
-    const { subject, html, text } = renderEmail(sub, matched, sourceMap)
-    emailsToSend.push({
-      from: RESEND_FROM,
-      to: [sub.email],
-      subject,
-      html,
-      text,
-      ...(sub.unsubUrl ? { headers: { 'List-Unsubscribe': `<${sub.unsubUrl}>` } } : {}),
-    })
+  const shouldSendDaily = isDailyWindow && dailyNotices.length > 0 && (FORCE_DAILY || lastDailySentDate !== todayShanghai)
+  if (isDailyWindow && !shouldSendDaily && dailyNotices.length > 0) {
+    console.log(`ℹ️  今日 (${todayShanghai}) 汇总日报已发送过，跳过重复发送；增量推送照常进行`)
   }
 
-  console.log(`✉️  准备向 ${emailsToSend.length} 位匹配用户发送通知邮件`)
-  if (emailsToSend.length === 0) return
+  // 稳定排序确保重试时批次划分一致
+  const sortedSubscribers = [...subscribers].sort((a, b) => a.email.localeCompare(b.email))
+  const instantEmails: OutgoingEmail[] = []
+  const dailyEmails: OutgoingEmail[] = []
 
-  // Resend Batch API 单次最多发送 100 封
-  const BATCH_SIZE = 100
-  let sentCount = 0
-  for (let i = 0; i < emailsToSend.length; i += BATCH_SIZE) {
-    const batch = emailsToSend.slice(i, i + BATCH_SIZE)
-    const res = await fetch('https://api.resend.com/emails/batch', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${RESEND_API_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(batch),
-      signal: AbortSignal.timeout(30_000),
-    })
-    if (!res.ok) {
-      console.error(`❌ 批次发送失败 (HTTP ${res.status}): ${await res.text()}`)
+  for (const sub of sortedSubscribers) {
+    if (sub.frequency === 'daily') {
+      if (!shouldSendDaily) continue
+      const matched = matchNotices(sub, dailyNotices)
+      if (matched.length > 0) dailyEmails.push(buildEmailItem(sub, matched, sourceMap))
     } else {
-      sentCount += batch.length
+      const matched = matchNotices(sub, instantNotices)
+      if (matched.length > 0) instantEmails.push(buildEmailItem(sub, matched, sourceMap))
     }
   }
 
-  console.log(`✅ 邮件推送完成：成功提交 ${sentCount}/${emailsToSend.length} 封邮件`)
+  console.log(`✉️  待发送：增量通知 ${instantEmails.length} 封，每日汇总 ${dailyEmails.length} 封`)
+  if (instantEmails.length === 0 && dailyEmails.length === 0) return
+
+  if (instantEmails.length > 0) {
+    const instantRes = await sendBatches('instant', data.updatedAt, instantEmails)
+    console.log(`✅ 增量推送完成：成功提交 ${instantRes.sent}/${instantEmails.length} 封（失败批次 ${instantRes.failedBatches}）`)
+  }
+
+  if (dailyEmails.length > 0) {
+    const dailyRunKey = FORCE_DAILY ? `${todayShanghai}-force-${data.updatedAt}` : todayShanghai
+    const dailyRes = await sendBatches('daily', dailyRunKey, dailyEmails)
+    console.log(`✅ 每日汇总完成：成功提交 ${dailyRes.sent}/${dailyEmails.length} 封（失败批次 ${dailyRes.failedBatches}）`)
+
+    if (dailyRes.failedBatches === 0) {
+      const markRes = await fetch(`${SUBSCRIPTION_API_URL}/api/daily-sent`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${SECRET_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ date: todayShanghai }),
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (!markRes.ok) {
+        console.error(`⚠️  回写日报发送日期失败 (HTTP ${markRes.status}): ${await markRes.text()}`)
+      } else {
+        console.log(`🗓️  已记录今日 (${todayShanghai}) 汇总日报发送状态`)
+      }
+    } else {
+      console.warn('⚠️  日报存在失败批次，暂不标记当日已发送，以便下次运行补发')
+    }
+  }
 }
 
 await main()

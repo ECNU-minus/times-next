@@ -200,8 +200,11 @@ async function main() {
 
   for (const n of previous) {
     if (!knownIds.has(n.sourceId)) continue
-    const time = Date.parse(n.date ?? n.firstSeenAt ?? '')
-    if (Number.isNaN(time) || time < cutoff) continue
+    const rawTime = n.date ?? n.firstSeenAt
+    if (rawTime) {
+      const time = Date.parse(rawTime)
+      if (!Number.isNaN(time) && time < cutoff) continue
+    }
     merged.set(n.link, n)
   }
   const isFirstRun = previous.length === 0
