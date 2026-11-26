@@ -3,7 +3,7 @@
  * 注意：此文件会被 Node 以 type stripping 方式直接执行，只能写类型，不要使用 enum 等需要编译的语法。
  */
 
-export type Category = 'general' | 'college' | 'science' | 'humanities'
+export type Category = 'general' | 'college' | 'faculty'
 
 /** 一个通知来源，对应 RSSHub 中的一条路由 */
 export interface Source {
@@ -45,7 +45,7 @@ export interface NoticesFile {
   notices: Notice[]
 }
 
-/** 邮件推送频率：instant = 每 4 小时增量推送；daily = 每日 20:00 汇总日报 */
+/** 邮件推送频率：instant = 每 2 小时增量推送；daily = 每日晚间汇总 */
 export type PushFrequency = 'instant' | 'daily'
 
 /** 订阅者配置 */
